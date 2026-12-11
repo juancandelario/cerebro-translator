@@ -5,7 +5,7 @@ const { Plugin, PluginSettingTab, Setting, Notice, requestUrl, MarkdownView, nor
 const DEFAULT_SETTINGS = {
     engine: 'gemini', // 'google_web' | 'gemini'
     geminiApiKey: '',
-    geminiModel: 'gemini-3.6-flash',
+    geminiModel: 'gemini-3.8-flash',
     targetLanguage: 'es',
     sourceLanguage: 'auto',
     fileNameMode: 'prefix', // 'prefix' | 'translated' | 'prefix_translated'
@@ -104,7 +104,7 @@ class CerebroTranslatorPlugin extends Plugin {
                     notice.setMessage('Traduciendo título de la nota...');
                     let translatedTitle = '';
                     if (this.settings.engine === 'gemini' && this.settings.geminiApiKey) {
-                        translatedTitle = await this.translateWithGemini(activeFile.basename);
+                        translatedTitle = await this.translateWithGemini(activeFile.basename, true);
                     } else {
                         translatedTitle = await this.requestGoogleTranslateChunk(activeFile.basename);
                     }
@@ -430,20 +430,58 @@ class CerebroTranslatorPlugin extends Plugin {
     }
 
     /**
+     * Normaliza comillas angulares añadidas por el modelo cuando el texto original no las contenía,
+     * protegiendo bloques de código y código en línea.
+     */
+    normalizeAddedGuillemets(translatedText, originalText) {
+        if (!translatedText || /[\u00ab\u00bb]/.test(originalText || '')) {
+            return translatedText;
+        }
+        if (!/[\u00ab\u00bb]/.test(translatedText)) {
+            return translatedText;
+        }
+
+        const useCurly = /[\u201c\u201d]/.test(originalText || '');
+        const openQ = useCurly ? '\u201c' : '"';
+        const closeQ = useCurly ? '\u201d' : '"';
+
+        // Proteger bloques de código y código en línea antes de sustituir comillas
+        const codeTokens = [];
+        let protectedOut = translatedText.replace(/```[\s\S]*?```|`[^`\n]+`/g, (match) => {
+            const idx = codeTokens.length;
+            codeTokens.push(match);
+            return `XYZGUILCODE${idx}XYZ`;
+        });
+
+        protectedOut = protectedOut
+            .replace(/\u00ab/g, openQ)
+            .replace(/\u00bb/g, closeQ);
+
+        for (let i = 0; i < codeTokens.length; i++) {
+            protectedOut = protectedOut.replace(`XYZGUILCODE${i}XYZ`, () => codeTokens[i]);
+        }
+        return protectedOut;
+    }
+
+    /**
      * Traducción opcional mediante la API oficial de Google Gemini
      */
-    async translateWithGemini(markdownText) {
+    async translateWithGemini(markdownText, isTitle = false) {
         const apiKey = this.settings.geminiApiKey;
-        const model = this.settings.geminiModel || 'gemini-3.6-flash';
+        const model = this.settings.geminiModel || 'gemini-3.8-flash';
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${apiKey}`;
 
-        const prompt = `Actúa como un traductor académico y profesional de alto nivel. Traduce la siguiente nota de Markdown del inglés al español.
+        const prompt = isTitle
+            ? `Traduce únicamente este título de nota del inglés al español neutro latinoamericano, de forma natural y precisa. Conserva las comillas del original y nunca introduzcas comillas angulares (\u00ab \u00bb) ni guiones largos (\u2014) que no estén en el original. Devuelve solo el título traducido en una sola línea, sin explicaciones ni comillas envolventes.\n\nTítulo:\n${markdownText}`
+            : `Actúa como un traductor profesional y editorial de alto nivel del inglés al español. Traduce la siguiente nota de Markdown completa, sin resumir ni omitir ningún pasaje.
 Reglas obligatorias:
-1. Mantén intactos todos los encabezados Markdown (#, ##, etc.), listas, bloques de citas y callouts.
-2. Mantén intactos todos los enlaces internos [[...]] y las URLs [texto](url).
-3. Mantén intactos todos los bloques de código y código en línea.
-4. El estilo en español debe ser riguroso, elegante y fluido.
-5. Devuelve única y exclusivamente el texto traducido, sin notas explicativas ni bloques de código envolventes.
+1. Emplea español neutro latinoamericano, culto, riguroso, natural y fluido, evitando calcos sintácticos del inglés y las formas "vosotros" o "vuestro" (salvo en citas bíblicas o clásicas donde correspondan).
+2. Mantén intactos todos los encabezados Markdown (#, ##, etc.), listas, tablas, bloques de citas y callouts (> [!NOTE], etc.).
+3. Mantén intactos todos los enlaces internos [[...]] y las URLs de los enlaces Markdown [texto](url), traduciendo únicamente el texto visible del enlace cuando corresponda.
+4. Mantén intactos todos los bloques de código y el código en línea.
+5. Guiones largos (Perfil §3.3): conserva fielmente los guiones largos (em-dash, \u2014) en los pasajes donde el texto original en inglés los emplea, pero NUNCA introduzcas guiones largos en párrafos donde el original no los usa; emplea comas, paréntesis o puntos en su lugar.
+6. Comillas (Perfil §3.3): conserva las comillas del texto original (comillas rectas " " o curvas inglesas \u201c \u201d y \u2018 \u2019). NUNCA sustituyas las comillas del original por comillas angulares (\u00ab \u00bb) ni introduzcas comillas angulares donde el original no las emplea.
+7. Devuelve única y exclusivamente el texto traducido, sin notas del traductor, sin comentarios metalingüísticos y sin bloques de código envolventes.
 
 Texto a traducir:
 ${markdownText}`;
@@ -455,6 +493,16 @@ ${markdownText}`;
                         { text: prompt }
                     ]
                 }
+            ],
+            generationConfig: {
+                temperature: isTitle ? 0.2 : 0.3,
+                maxOutputTokens: isTitle ? 2048 : 32768
+            },
+            safetySettings: [
+                { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE' },
+                { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_NONE' },
+                { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_NONE' },
+                { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' }
             ]
         };
 
@@ -472,15 +520,28 @@ ${markdownText}`;
         }
 
         const data = response.json;
-        if (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) {
-            const textParts = data.candidates[0].content.parts
-                .filter(p => p.text && !p.thought)
-                .map(p => p.text);
-            if (textParts.length > 0) {
-                return textParts.join('');
+        const candidate = data.candidates && data.candidates[0];
+        if (candidate) {
+            const finishReason = String(candidate.finishReason || '').toUpperCase();
+            if (finishReason.includes('SAFETY') || finishReason.includes('PROHIBITED')) {
+                throw new Error(`Gemini bloqueó la traducción por filtro de contenido (${finishReason}).`);
             }
-            if (data.candidates[0].content.parts[0].text) {
-                return data.candidates[0].content.parts[0].text;
+            if (finishReason === 'MAX_TOKENS') {
+                throw new Error('La nota excedió el límite de salida (32768 tokens) y quedó truncada.');
+            }
+            if (candidate.content && candidate.content.parts) {
+                const textParts = candidate.content.parts
+                    .filter(p => p.text && !p.thought)
+                    .map(p => p.text);
+                let resultText = '';
+                if (textParts.length > 0) {
+                    resultText = textParts.join('');
+                } else if (candidate.content.parts[0] && candidate.content.parts[0].text) {
+                    resultText = candidate.content.parts[0].text;
+                }
+                if (resultText) {
+                    return this.normalizeAddedGuillemets(resultText, markdownText);
+                }
             }
         }
 
@@ -536,13 +597,14 @@ class CerebroTranslatorSettingTab extends PluginSettingTab {
 
             new Setting(containerEl)
                 .setName('Modelo de Gemini')
-                .setDesc('Modelo a utilizar para la traducción.')
+                .setDesc('Modelo a utilizar para la traducción (por defecto: Gemini 3.8 Flash con maxOutputTokens 32768).')
                 .addDropdown(dropdown => {
                     dropdown
-                        .addOption('gemini-3.6-flash', 'Gemini 3.6 Flash (Recomendado)')
-                        .addOption('gemini-3.8-flash', 'Gemini 3.8 Flash')
+                        .addOption('gemini-3.8-flash', 'Gemini 3.8 Flash (Recomendado)')
+                        .addOption('gemini-3.6-flash', 'Gemini 3.6 Flash')
+                        .addOption('gemini-3.5-flash-lite', 'Gemini 3.5 Flash-Lite (Rápido)')
                         .addOption('gemini-flash-latest', 'Gemini Flash (Última versión)')
-                        .setValue(this.plugin.settings.geminiModel)
+                        .setValue(this.plugin.settings.geminiModel || 'gemini-3.8-flash')
                         .onChange(async (value) => {
                             this.plugin.settings.geminiModel = value;
                             await this.plugin.saveSettings();

@@ -6,7 +6,7 @@ Plugin para Obsidian que traduce notas completas de inglés a español, creando 
 
 - Compatible con **iOS (iPhone y iPad)** y **macOS (Desktop)**.
 - Motor de traducción web gratuito sin necesidad de API key ni registros.
-- Soporte opcional para Google Gemini API (clave gratuita de Google AI Studio).
+- Soporte nativo para Google Gemini API con `gemini-3.8-flash` (clave gratuita de Google AI Studio, `maxOutputTokens: 32768`, español neutro latinoamericano y conservación fiel de guiones largos y comillas del original).
 - Preserva la estructura de wikilinks `[[Nota]]` y `[[Nota|Alias]]` para no romper el grafo.
 - Preserva bloques de código, código en línea y callouts.
 - Opciones configurables para el nombre de la nota traducida (prefijo, título traducido, o ambos).
